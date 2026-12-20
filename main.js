@@ -7,6 +7,13 @@ const async = require('async')
 const axios = require('axios')
 const opn = require('open')
 const HttpReceiver = require('./httpListener.js')
+
+// A channel whose meta request is refused (4xx) is skipped for this long before trying again.
+const META_RETRY_MS = 30 * 60 * 1000
+// Wait between failed token refreshes: starts at the first value, doubles, stops at the second.
+const REFRESH_BACKOFF_START_MS = 30 * 1000
+const REFRESH_BACKOFF_MAX_MS = 15 * 60 * 1000
+
 class ModuleInstance extends InstanceBase {
 	constructor(internal) {
 		super(internal)
@@ -16,6 +23,17 @@ class ModuleInstance extends InstanceBase {
 		this.config = config
 		this.stat
 		this.isAlreadyRefreshingToken = false
+
+		// Token refresh state: one refresh at a time, backoff after a failure
+		this._refreshPromise = null
+		this._authFailed = false
+		this._refreshBackoffMs = 0
+		this._refreshBlockedUntil = 0
+
+		// Channel meta state: channels whose meta request failed with a 4xx
+		this._metaSkip = new Map() // channel id -> { until, status }
+		this._metaWarned = new Set() // channel ids already warned about since module start
+		this._lastMeta = new Map() // channel id -> last good meta
 
 		//Base Api client
 		this.api = axios.create({
@@ -30,7 +48,7 @@ class ModuleInstance extends InstanceBase {
 			},
 			function (error) {
 				return Promise.reject(error)
-			}
+			},
 		)
 
 		//Handle Refresh Token
@@ -40,16 +58,19 @@ class ModuleInstance extends InstanceBase {
 			},
 			async (error) => {
 				const originalConfig = error.config
-				if (error.response) {
+				if (error.response && originalConfig) {
 					if (error.response.status === 401 && !originalConfig._retry) {
 						originalConfig._retry = true
 
-						await this.RunRefreshFlow()
-						return this.api.request(originalConfig)
+						// Every request that gets a 401 waits on the same refresh, then retries once
+						// with the new token (the request interceptor above sets the header).
+						if (await this.RunRefreshFlow()) {
+							return this.api.request(originalConfig)
+						}
 					}
 				}
 				return Promise.reject(error)
-			}
+			},
 		)
 
 		if (this.checkConfiguration()) {
@@ -62,7 +83,7 @@ class ModuleInstance extends InstanceBase {
 
 		this.pollTime = this.config.pollTime ? this.config.pollTime * 1000 : 30000
 		this.timedPoll = this.poll.bind(this)
-		if(this.pollTime > 0) {
+		if (this.pollTime > 0) {
 			this.poll_interval = setInterval(this.timedPoll, this.pollTime) //ms for poll
 		}
 
@@ -73,6 +94,7 @@ class ModuleInstance extends InstanceBase {
 	// When module gets deleted
 	async destroy() {
 		this.log('debug', 'destroy')
+		clearInterval(this.poll_interval)
 	}
 
 	async configUpdated(config) {
@@ -105,7 +127,7 @@ class ModuleInstance extends InstanceBase {
 		//Reset poll interval incase value changed
 		clearInterval(this.poll_interval)
 		this.pollTime = this.config.pollTime ? this.config.pollTime * 1000 : 30000
-		if(this.pollTime > 0) {
+		if (this.pollTime > 0) {
 			this.poll_interval = setInterval(this.timedPoll, this.pollTime) //ms for poll
 		}
 
@@ -205,13 +227,26 @@ class ModuleInstance extends InstanceBase {
 
 		this.pollInProgress = true
 
-		this.platforms = await this.getPlatforms()
-		this.channels = await this.getChannels()
+		// poll() runs from a timer, so it must never reject: an unhandled rejection
+		// stops the module process and Companion restarts it.
+		try {
+			// After a failed token refresh, wait for the backoff before calling the API again
+			if (this._authFailed && !(await this.RunRefreshFlow())) {
+				return
+			}
 
-		//Retrieve meta for each channel in parallel
-		await async.each(this.channels, async channel => {
-			channel.meta = await this.getChannelMeta(channel.id)
-		}).then(() => {
+			const platforms = await this.getPlatforms()
+			if (Array.isArray(platforms)) this.platforms = platforms
+
+			const channels = await this.getChannels()
+			if (!Array.isArray(channels)) return
+			this.channels = channels
+
+			//Retrieve meta for each channel in parallel
+			await async.each(this.channels, async (channel) => {
+				channel.meta = await this.getChannelMeta(channel)
+			})
+
 			//Update Feedbacks
 			this.updateFeedbacks()
 
@@ -223,9 +258,14 @@ class ModuleInstance extends InstanceBase {
 
 			//Update Variables
 			this.updateVariables()
-		}).finally(() => {
+		} catch (error) {
+			// The request helper has already logged API errors; this catches anything else
+			if (!error || !error.isAxiosError) {
+				this.log('error', 'Poll failed: ' + (error && error.message ? error.message : error))
+			}
+		} finally {
 			this.pollInProgress = false
-		})	
+		}
 	}
 
 	//Checks that needed configuration values are present
@@ -262,7 +302,9 @@ class ModuleInstance extends InstanceBase {
 			if (!(await this.RunRefreshFlow())) {
 				//Failed to get access token
 				this.log('error', 'Failed to get access token')
-				this.updateStatus(InstanceStatus.BadConfig)
+				// A failed refresh has already set a status and will be retried by poll();
+				// BadConfig would stop polling for good, so only use it when nothing was tried.
+				if (!this._authFailed) this.updateStatus(InstanceStatus.BadConfig)
 				return false
 			}
 		}
@@ -278,7 +320,14 @@ class ModuleInstance extends InstanceBase {
 				console.log('Test request successful')
 			})
 			.catch((error) => {
-				this.updateStatus(InstanceStatus.Error)
+				// InstanceStatus.Error does not exist; use a real status with a readable message.
+				// If a token refresh just failed, keep the status it set.
+				if (this._authFailed) return false
+				const status = error && error.response ? error.response.status : undefined
+				this.updateStatus(
+					InstanceStatus.ConnectionFailure,
+					status ? `Restream API test request failed (${status})` : 'Unable to reach Restream API',
+				)
 				return false
 			})
 
@@ -295,9 +344,14 @@ class ModuleInstance extends InstanceBase {
 			url: 'https://api.restream.io/v2/platform/all',
 		}
 
-		var response = await axios(config)
-		var platforms = response.data
-		return platforms
+		try {
+			var response = await axios(config)
+			return response.data
+		} catch (err) {
+			// Keep the platform list from the last good poll
+			this.log('warn', `Could not load platform list (GET /platform/all): ${describeAxiosError(err)}`)
+			return undefined
+		}
 	}
 
 	async getChannels() {
@@ -323,28 +377,71 @@ class ModuleInstance extends InstanceBase {
 			},
 		}
 
-		await this.apiWrapper(reqconfig)
+		// The action callback does not wait for this, so it must not reject.
+		// apiWrapper has already logged the failure.
+		try {
+			await this.apiWrapper(reqconfig)
+		} catch (error) {
+			return
+		}
 
 		//Manually Poll
 		this.poll()
 	}
 
-	async getChannelMeta(channelID) {
-		console.log('Getting Channel Meta')
-		const reqconfig = {
-			method: 'get',
-			url: `/user/channel-meta/${channelID}`,
+	// Returns the channel's meta, or {} / the last good meta when it cannot be read.
+	// A channel whose meta request is refused with a 4xx (for example 400) is logged once,
+	// then skipped on later polls and retried every META_RETRY_MS.
+	async getChannelMeta(channel) {
+		const channelID = channel && typeof channel === 'object' ? channel.id : channel
+		const key = String(channelID)
+		const path = `/user/channel-meta/${channelID}`
+		const lastMeta = this._lastMeta.get(key) || {}
+
+		const skip = this._metaSkip.get(key)
+		if (skip && Date.now() < skip.until) {
+			return lastMeta
 		}
 
-		var meta = {};
-
-		try{
-			meta = await this.apiWrapper(reqconfig)
-		} catch (error) {
-			console.log('Error getting channel meta:', error)
+		try {
+			const meta = await this.apiWrapper({ method: 'get', url: path }, { quiet: true })
+			if (skip) {
+				this._metaSkip.delete(key)
+				this.log('info', `Channel meta is readable again for ${this.channelLabel(channel)} (GET ${path})`)
+			}
+			const good = meta && typeof meta === 'object' ? meta : {}
+			this._lastMeta.set(key, good)
+			return good
+		} catch (err) {
+			const status = err && err.response ? err.response.status : undefined
+			if (status >= 400 && status < 500 && status !== 401 && status !== 429) {
+				this._metaSkip.set(key, { until: Date.now() + META_RETRY_MS, status })
+				if (!this._metaWarned.has(key)) {
+					this._metaWarned.add(key)
+					this.log(
+						'warn',
+						`Channel meta not available for ${this.channelLabel(channel)}: GET ${path} returned ${describeAxiosError(err)}. ` +
+							`Skipping its meta, retrying every ${META_RETRY_MS / 60000} min. Channel on/off is not affected.`,
+					)
+				} else {
+					console.log(`Channel meta still not available: GET ${path} returned ${status}`)
+				}
+			} else {
+				// 5xx, network trouble or an auth problem: log as before and try again next poll
+				this.log('error', `Bad Response from Restream API - ${describeAxiosError(err)} (GET ${path})`)
+			}
+			return lastMeta
 		}
+	}
 
-		return meta
+	// "Platform (Display name)" for log lines; safe when platforms or the channel are missing
+	channelLabel(channel) {
+		if (!channel || typeof channel !== 'object') return `channel ${channel}`
+		const platform = Array.isArray(this.platforms)
+			? this.platforms.find((ptfrm) => ptfrm.id == channel.streamingPlatformId)
+			: undefined
+		const platformName = platform ? platform.name : `platform ${channel.streamingPlatformId}`
+		return `${platformName} (${channel.displayName}) [channel ${channel.id}]`
 	}
 
 	async setChannelMeta(channelID, title) {
@@ -403,102 +500,138 @@ class ModuleInstance extends InstanceBase {
 			this.config.refreshToken = response.data.refreshToken
 			this.saveConfig(this.config)
 		}
-		console.log(this.config)
+		// (Removed console.log(this.config): it printed the client secret and tokens.)
 	}
 
-	async RunRefreshFlow() {
-		if (this._refreshFlowRunning) {
-			//TODO: If it is already running, but immediately returns, the API may retry the request before the refreshFlow Completes
-			console.log('Already attempting to refresh Token')
-			return
+	// Refresh the access token. Only one refresh runs at a time: every caller that arrives
+	// while it runs waits for the same result. Resolves true or false; never rejects.
+	RunRefreshFlow() {
+		if (this._refreshPromise) {
+			console.log('Already attempting to refresh Token, waiting for it')
+			return this._refreshPromise
 		}
+		this._refreshPromise = this._doRefresh()
+			.catch((err) => {
+				this.log('error', 'Unknown Error while attempting to refresh token: ' + (err && err.message))
+				this._refreshFailed(InstanceStatus.UnknownError, 'Token refresh failed (unknown error)')
+				return false
+			})
+			.finally(() => {
+				this._refreshPromise = null
+			})
+		return this._refreshPromise
+	}
+
+	async _doRefresh() {
 		if (!this.config.refreshToken) {
 			this.log('error', 'Missing Refresh Token')
-			return
+			return false
 		}
 		if (!this.config.clientID) {
 			this.log('error', 'Missing Client ID')
-			return
+			return false
 		}
 		if (!this.config.clientSecret) {
 			this.log('error', 'Missing Client Secret')
-			return
+			return false
+		}
+
+		// After a failed refresh, wait out the backoff instead of calling Restream on every request
+		if (Date.now() < this._refreshBlockedUntil) {
+			return false
 		}
 
 		console.log('Fetching new access Token')
-		this._refreshFlowRunning = true
 		const params = new URLSearchParams()
 		params.append('grant_type', 'refresh_token')
 		params.append('refresh_token', this.config.refreshToken)
 
-		var response = await axios
-			.post('https://api.restream.io/oauth/token', params, {
+		let response
+		try {
+			response = await axios.post('https://api.restream.io/oauth/token', params, {
 				headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
 				auth: {
 					username: this.config.clientID,
 					password: this.config.clientSecret,
 				},
-			}).catch((err) => {
-				if (err.response) {
-					// The client was given an error response (5xx, 4xx)
-					console.log(err.response.data)
-					console.log(err.response.status)
-					console.log(err.response.headers)
-					if (err.response.status == 400) {
-						this.log('error', 'Refresh Token Expired, please reauthenticate')
-						this.config.accessToken = undefined
-						this.config.refreshToken = undefined
-						this.updateStatus(InstanceStatus.BadConfig, 'Refresh Token Expired')
-						this.saveConfig(this.config)
-					}
-				} else if (err.request) {
-					this.log('error', 'Unable to connect to Restream API')
-					this.updateStatus(InstanceStatus.ConnectionFailure, 'Unable to connect to Restream API')
-				} else {
-					this.log('error', 'Unknown Error while attempting to refresh token')
-					this.updateStatus(InstanceStatus.UnknownError, 'Unknown Error')
-				}
 			})
-		if(response.status != 200) {
-			this.log('error', 'Unable to refresh token')
-			this._refreshFlowRunning = false
+		} catch (err) {
+			if (err && err.response) {
+				// Restream refused the refresh (400/401 usually means the refresh token or client
+				// credentials are no longer valid). Keep the stored tokens, so a temporary fault on
+				// Restream's side does not wipe the setup, and keep retrying with backoff.
+				this.log(
+					'error',
+					`Token refresh refused by Restream (POST /oauth/token): ${describeAxiosError(err)}. ` +
+						'If this continues, re-authorise the connection.',
+				)
+				this._refreshFailed(
+					InstanceStatus.AuthenticationFailure,
+					`Token refresh refused (${err.response.status}); retrying. Re-authorise if it continues.`,
+				)
+			} else if (err && err.request) {
+				this.log('error', 'Unable to connect to Restream API to refresh token')
+				this._refreshFailed(InstanceStatus.ConnectionFailure, 'Unable to connect to Restream API')
+			} else {
+				this.log('error', 'Unknown Error while attempting to refresh token: ' + (err && err.message))
+				this._refreshFailed(InstanceStatus.UnknownError, 'Token refresh failed (unknown error)')
+			}
+			return false
+		}
+
+		const data = response && response.data
+		if (!data || !data.accessToken) {
+			this.log('error', `Unable to refresh token: unexpected response from Restream (${response && response.status})`)
+			this._refreshFailed(InstanceStatus.UnknownError, 'Token refresh returned no access token')
 			return false
 		}
 
 		this.log('info', 'Refresh Token Success, saving tokens')
-		this.config.accessToken = response.data.accessToken
-		this.config.refreshToken = response.data.refreshToken
+		this.config.accessToken = data.accessToken
+		if (data.refreshToken) this.config.refreshToken = data.refreshToken
 		this.saveConfig(this.config)
 
-		//Set api client auth header to new token
-		this.api.headers['Authorization'] = `Bearer ${this.config.accessToken}`
+		// The request interceptor reads this.config.accessToken on every request, so there is
+		// no header to update here. (v0.1.1 wrote to this.api.headers, which does not exist on
+		// an axios instance; that TypeError restarted the module every hour.)
+		this._authFailed = false
+		this._refreshBackoffMs = 0
+		this._refreshBlockedUntil = 0
 		this.updateStatus(InstanceStatus.Ok)
 		return true
-
 	}
 
-	async apiWrapper(reqconfig) {
-		var response
-		await this.api
-			.request(reqconfig)
-			.then(function (res) {
-				response = res
-			})
-			.catch((err) => {
-				if (err.response) {
+	_refreshFailed(status, message) {
+		this._authFailed = true
+		this._refreshBackoffMs = this._refreshBackoffMs
+			? Math.min(this._refreshBackoffMs * 2, REFRESH_BACKOFF_MAX_MS)
+			: REFRESH_BACKOFF_START_MS
+		this._refreshBlockedUntil = Date.now() + this._refreshBackoffMs
+		this.log('warn', `Next token refresh attempt in ${Math.round(this._refreshBackoffMs / 1000)} s`)
+		this.updateStatus(status, message)
+	}
+
+	// Make a request to the Restream API and return the response body.
+	// On failure it logs one line naming the status and path (never headers or tokens)
+	// and throws, so callers can decide what to do. { quiet: true } skips the log line.
+	async apiWrapper(reqconfig, options = {}) {
+		try {
+			const response = await this.api.request(reqconfig)
+			return response.data
+		} catch (err) {
+			if (!options.quiet) {
+				const where = `${String(reqconfig.method || 'get').toUpperCase()} ${reqconfig.url}`
+				if (err && err.response) {
 					// The client was given an error response (5xx, 4xx)
-					console.log(err.response.data)
-					console.log(err.response.status)
-					console.log(err.response.headers)
-					this.log('error', 'Bad Response from Restream API - ' + err.response.status)
-				} else if (err.request) {
-					this.log('error', 'Error connecting to restream API')
+					this.log('error', `Bad Response from Restream API - ${describeAxiosError(err)} (${where})`)
+				} else if (err && err.request) {
+					this.log('error', `Error connecting to restream API (${where})`)
 				} else {
-					this.log('error', 'Unknown Error')
+					this.log('error', `Unknown Error (${where}): ${err && err.message}`)
 				}
-				return
-			})
-		return response.data
+			}
+			throw err
+		}
 	}
 
 	updateStatus(status, message) {
@@ -507,4 +640,29 @@ class ModuleInstance extends InstanceBase {
 	}
 }
 
-runEntrypoint(ModuleInstance, UpgradeScripts)
+// "400" plus Restream's short error message, if it sent one. Never includes headers or tokens.
+function describeAxiosError(err) {
+	if (!err) return 'unknown error'
+	if (!err.response) return err.code || err.message || 'no response'
+	const body = err.response.data
+	let detail = ''
+	if (body && typeof body === 'object') {
+		const e = body.error && typeof body.error === 'object' ? body.error : body
+		detail = e.message || e.error_description || e.name || ''
+		if (typeof detail !== 'string') detail = ''
+	}
+	// Collapse whitespace, blank out anything that looks like a token, keep it short
+	detail = detail
+		.replace(/\s+/g, ' ')
+		.replace(/[A-Za-z0-9._~+/=-]{24,}/g, '[redacted]')
+		.slice(0, 120)
+	return detail ? `${err.response.status} "${detail}"` : `${err.response.status}`
+}
+
+module.exports = ModuleInstance
+module.exports.describeAxiosError = describeAxiosError
+
+// Tests load this file without Companion; they set this variable so the module does not start.
+if (!process.env.RESTREAM_MODULE_TEST) {
+	runEntrypoint(ModuleInstance, UpgradeScripts)
+}
