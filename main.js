@@ -30,7 +30,7 @@ class ModuleInstance extends InstanceBase {
 			},
 			function (error) {
 				return Promise.reject(error)
-			}
+			},
 		)
 
 		//Handle Refresh Token
@@ -49,7 +49,7 @@ class ModuleInstance extends InstanceBase {
 					}
 				}
 				return Promise.reject(error)
-			}
+			},
 		)
 
 		if (this.checkConfiguration()) {
@@ -62,7 +62,7 @@ class ModuleInstance extends InstanceBase {
 
 		this.pollTime = this.config.pollTime ? this.config.pollTime * 1000 : 30000
 		this.timedPoll = this.poll.bind(this)
-		if(this.pollTime > 0) {
+		if (this.pollTime > 0) {
 			this.poll_interval = setInterval(this.timedPoll, this.pollTime) //ms for poll
 		}
 
@@ -105,7 +105,7 @@ class ModuleInstance extends InstanceBase {
 		//Reset poll interval incase value changed
 		clearInterval(this.poll_interval)
 		this.pollTime = this.config.pollTime ? this.config.pollTime * 1000 : 30000
-		if(this.pollTime > 0) {
+		if (this.pollTime > 0) {
 			this.poll_interval = setInterval(this.timedPoll, this.pollTime) //ms for poll
 		}
 
@@ -209,23 +209,26 @@ class ModuleInstance extends InstanceBase {
 		this.channels = await this.getChannels()
 
 		//Retrieve meta for each channel in parallel
-		await async.each(this.channels, async channel => {
-			channel.meta = await this.getChannelMeta(channel.id)
-		}).then(() => {
-			//Update Feedbacks
-			this.updateFeedbacks()
+		await async
+			.each(this.channels, async (channel) => {
+				channel.meta = await this.getChannelMeta(channel.id)
+			})
+			.then(() => {
+				//Update Feedbacks
+				this.updateFeedbacks()
 
-			//Check Feedbacks
-			this.checkFeedbacks()
+				//Check Feedbacks
+				this.checkFeedbacks()
 
-			//Update Actions
-			this.updateActions()
+				//Update Actions
+				this.updateActions()
 
-			//Update Variables
-			this.updateVariables()
-		}).finally(() => {
-			this.pollInProgress = false
-		})	
+				//Update Variables
+				this.updateVariables()
+			})
+			.finally(() => {
+				this.pollInProgress = false
+			})
 	}
 
 	//Checks that needed configuration values are present
@@ -336,9 +339,9 @@ class ModuleInstance extends InstanceBase {
 			url: `/user/channel-meta/${channelID}`,
 		}
 
-		var meta = {};
+		var meta = {}
 
-		try{
+		try {
 			meta = await this.apiWrapper(reqconfig)
 		} catch (error) {
 			console.log('Error getting channel meta:', error)
@@ -438,7 +441,8 @@ class ModuleInstance extends InstanceBase {
 					username: this.config.clientID,
 					password: this.config.clientSecret,
 				},
-			}).catch((err) => {
+			})
+			.catch((err) => {
 				if (err.response) {
 					// The client was given an error response (5xx, 4xx)
 					console.log(err.response.data)
@@ -459,7 +463,7 @@ class ModuleInstance extends InstanceBase {
 					this.updateStatus(InstanceStatus.UnknownError, 'Unknown Error')
 				}
 			})
-		if(response.status != 200) {
+		if (response.status != 200) {
 			this.log('error', 'Unable to refresh token')
 			this._refreshFlowRunning = false
 			return false
@@ -474,7 +478,6 @@ class ModuleInstance extends InstanceBase {
 		this.api.headers['Authorization'] = `Bearer ${this.config.accessToken}`
 		this.updateStatus(InstanceStatus.Ok)
 		return true
-
 	}
 
 	async apiWrapper(reqconfig) {
